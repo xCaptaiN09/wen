@@ -2,15 +2,23 @@ package qwen
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -77,6 +85,17 @@ type PlanStatus struct {
 	Status           string `json:"status"`
 }
 
+type UploadedFile struct {
+	ID        string `json:"id,omitempty"`
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	FileType  string `json:"file_type"`
+	ShowType  string `json:"showType"`
+	FileClass string `json:"file_class"`
+	Status    string `json:"status"`
+	URL       string `json:"url"`
+}
+
 func newTransport(headerTimeout time.Duration) *http.Transport {
 	return &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
@@ -106,7 +125,7 @@ func (c *Client) userAgent() string {
 	if c.session.UserAgent != "" {
 		return c.session.UserAgent
 	}
-	return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 }
 
 func (c *Client) feVersion() string {
@@ -285,11 +304,11 @@ func (c *Client) setCommonHeaders(req *http.Request, hasBody, withAuth bool) {
 	}
 }
 
-func (c *Client) newRequest(method, fullURL string, body io.Reader) (*http.Request, error) {
+func (c *Client) newRequest(ctx context.Context, method, fullURL string, body io.Reader) (*http.Request, error) {
 	if err := c.EnsureToken(); err != nil {
 		return nil, fmt.Errorf("refresh token: %w", err)
 	}
-	req, err := http.NewRequest(method, fullURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +320,7 @@ func (c *Client) newRequest(method, fullURL string, body io.Reader) (*http.Reque
 }
 
 func (c *Client) DoURL(method, fullURL string, body io.Reader) (*http.Response, error) {
-	req, err := c.newRequest(method, fullURL, body)
+	req, err := c.newRequest(context.Background(), method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +332,11 @@ func (c *Client) DoURL(method, fullURL string, body io.Reader) (*http.Response, 
 }
 
 func (c *Client) DoStreamURL(method, fullURL string, body io.Reader) (*http.Response, error) {
-	req, err := c.newRequest(method, fullURL, body)
+	return c.DoStreamURLCtx(context.Background(), method, fullURL, body)
+}
+
+func (c *Client) DoStreamURLCtx(ctx context.Context, method, fullURL string, body io.Reader) (*http.Response, error) {
+	req, err := c.newRequest(ctx, method, fullURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -431,5 +454,189 @@ func (c *Client) Plan() (*PlanStatus, error) {
 		MemberName:       mOut.Data.MemberName,
 		RemainingPercent: uOut.Data.RemainingPercent,
 		Status:           uOut.Data.Status,
+	}, nil
+}
+
+func imageMime(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	case ".bmp":
+		return "image/bmp"
+	default:
+		return "image/png"
+	}
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte(data))
+	return h.Sum(nil)
+}
+
+func ossPathEscape(p string) string {
+	parts := strings.Split(strings.TrimLeft(p, "/"), "/")
+	for i, seg := range parts {
+		parts[i] = strings.ReplaceAll(url.PathEscape(seg), "+", "%20")
+	}
+	return strings.Join(parts, "/")
+}
+
+func (c *Client) UploadImage(ctx context.Context, path string) (*UploadedFile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	name := filepath.Base(path)
+	mime := imageMime(path)
+
+	reqBody, _ := json.Marshal(map[string]string{
+		"filename": name,
+		"filesize": strconv.Itoa(len(data)),
+		"filetype": "image",
+	})
+
+	type stsPayload struct {
+		AccessKeyID     string `json:"access_key_id"`
+		AccessKeySecret string `json:"access_key_secret"`
+		SecurityToken   string `json:"security_token"`
+		BucketName      string `json:"bucketname"`
+		Region          string `json:"region"`
+		Endpoint        string `json:"endpoint"`
+		FileID          string `json:"file_id"`
+		FilePath        string `json:"file_path"`
+		FileURL         string `json:"file_url"`
+	}
+
+	var sts stsPayload
+	var lastErr error
+	for _, ep := range []string{"/api/v2/files/getstsToken", "/api/v1/files/getstsToken"} {
+		resp, err := c.DoURL(http.MethodPost, BaseURL+ep, bytes.NewReader(reqBody))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("%s returned %d: %s", ep, resp.StatusCode, string(raw))
+			continue
+		}
+		var env struct {
+			Success bool            `json:"success"`
+			Data    json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(raw, &env) != nil || !env.Success {
+			lastErr = fmt.Errorf("%s failed: %s", ep, string(raw))
+			continue
+		}
+		if err := json.Unmarshal(env.Data, &sts); err != nil {
+			lastErr = err
+			continue
+		}
+		if sts.FilePath != "" && sts.AccessKeyID != "" {
+			lastErr = nil
+			break
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+
+	endpoint := strings.TrimPrefix(strings.TrimPrefix(sts.Endpoint, "https://"), "http://")
+	endpoint = strings.TrimRight(endpoint, "/")
+	region := strings.TrimPrefix(sts.Region, "oss-")
+	escapedObj := ossPathEscape(sts.FilePath)
+	putURL := fmt.Sprintf("https://%s.%s/%s", sts.BucketName, endpoint, escapedObj)
+
+	now := time.Now().UTC()
+	dateISO := now.Format("20060102T150405Z")
+	dateDay := now.Format("20060102")
+	payloadHash := "UNSIGNED-PAYLOAD"
+
+	headers := map[string]string{
+		"content-type":         mime,
+		"x-oss-content-sha256": payloadHash,
+		"x-oss-date":           dateISO,
+		"x-oss-security-token": sts.SecurityToken,
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var canonHeaders strings.Builder
+	for _, k := range keys {
+		canonHeaders.WriteString(k)
+		canonHeaders.WriteByte(':')
+		canonHeaders.WriteString(strings.TrimSpace(headers[k]))
+		canonHeaders.WriteByte('\n')
+	}
+
+	canonURI := fmt.Sprintf("/%s/%s", sts.BucketName, escapedObj)
+	canonReq := strings.Join([]string{
+		"PUT",
+		canonURI,
+		"",
+		canonHeaders.String(),
+		"",
+		payloadHash,
+	}, "\n")
+
+	canonHash := sha256.Sum256([]byte(canonReq))
+	scope := fmt.Sprintf("%s/%s/oss/aliyun_v4_request", dateDay, region)
+	strToSign := strings.Join([]string{
+		"OSS4-HMAC-SHA256",
+		dateISO,
+		scope,
+		hex.EncodeToString(canonHash[:]),
+	}, "\n")
+
+	kDate := hmacSHA256([]byte("aliyun_v4"+sts.AccessKeySecret), dateDay)
+	kRegion := hmacSHA256(kDate, region)
+	kService := hmacSHA256(kRegion, "oss")
+	kSigning := hmacSHA256(kService, "aliyun_v4_request")
+	sig := hex.EncodeToString(hmacSHA256(kSigning, strToSign))
+
+	authHeader := fmt.Sprintf("OSS4-HMAC-SHA256 Credential=%s/%s,Signature=%s", sts.AccessKeyID, scope, sig)
+
+	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, putURL, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	putReq.Header.Set("Content-Type", mime)
+	putReq.Header.Set("x-oss-content-sha256", payloadHash)
+	putReq.Header.Set("x-oss-date", dateISO)
+	putReq.Header.Set("x-oss-security-token", sts.SecurityToken)
+	putReq.Header.Set("Authorization", authHeader)
+
+	putResp, err := c.http.Do(putReq)
+	if err != nil {
+		return nil, fmt.Errorf("oss upload: %w", err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	putResp.Body.Close()
+	if putResp.StatusCode < 200 || putResp.StatusCode >= 300 {
+		return nil, fmt.Errorf("oss upload returned %d: %s", putResp.StatusCode, string(putBody))
+	}
+
+	cdnURL := sts.FileURL
+	if cdnURL == "" {
+		cdnURL = putURL
+	}
+	return &UploadedFile{
+		ID:        sts.FileID,
+		Type:      "image",
+		Name:      name,
+		FileType:  mime,
+		ShowType:  "image",
+		FileClass: "vision",
+		Status:    "uploaded",
+		URL:       cdnURL,
 	}, nil
 }

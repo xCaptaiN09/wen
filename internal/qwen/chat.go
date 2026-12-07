@@ -3,6 +3,7 @@ package qwen
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -21,7 +22,8 @@ type ChatSummary struct {
 type HistoryMessage struct {
 	ID          string   `json:"id"`
 	Role        string   `json:"role"`
-	Content     string   `json:"content"`
+	RawContent  json.RawMessage `json:"content"`
+	Content     string          `json:"-"`
 	Models      []string `json:"models"`
 	ParentID    *string  `json:"parentId"`
 	ChildrenIDs []string `json:"childrenIds"`
@@ -173,7 +175,10 @@ func (c *Client) CreateChat(model string) (string, error) {
 			return "", err
 		}
 		if werr := extractWAFError(body); werr != nil {
-			if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+			if attempt == 0 && c.OnWAF != nil {
+				if wafErr := c.OnWAF(werr.URL); wafErr != nil {
+					return "", wafErr
+				}
 				continue
 			}
 			return "", werr
@@ -207,12 +212,19 @@ func (c *Client) CreateChat(model string) (string, error) {
 }
 
 func (c *Client) StreamTurn(chatID, parentID, model, prompt string, opts StreamOpts, onDelta func(phase, content string)) (StreamResult, error) {
+	return c.StreamTurnCtx(context.Background(), chatID, parentID, model, prompt, nil, opts, onDelta)
+}
+
+func (c *Client) StreamTurnCtx(ctx context.Context, chatID, parentID, model, prompt string, files []UploadedFile, opts StreamOpts, onDelta func(phase, content string)) (StreamResult, error) {
 	var pPtr *string
 	if parentID != "" {
 		pPtr = &parentID
 	}
 	ts := time.Now().Unix()
 	fc := buildFeatureConfig(opts, true)
+	if files == nil {
+		files = []UploadedFile{}
+	}
 
 	payload := map[string]any{
 		"stream":             true,
@@ -231,7 +243,7 @@ func (c *Client) StreamTurn(chatID, parentID, model, prompt string, opts StreamO
 				"role":           "user",
 				"content":        prompt,
 				"user_action":    "chat",
-				"files":          []any{},
+				"files":          files,
 				"timestamp":      ts,
 				"models":         []string{model},
 				"chat_type":      "t2t",
@@ -245,10 +257,14 @@ func (c *Client) StreamTurn(chatID, parentID, model, prompt string, opts StreamO
 			},
 		},
 	}
-	return c.postCompletionStream(chatID, payload, onDelta)
+	return c.postCompletionStreamCtx(ctx, chatID, payload, onDelta)
 }
 
 func (c *Client) StreamToolResults(chatID, parentID, model string, results map[string][]map[string]string, opts StreamOpts, onDelta func(phase, content string)) (StreamResult, error) {
+	return c.StreamToolResultsCtx(context.Background(), chatID, parentID, model, results, opts, onDelta)
+}
+
+func (c *Client) StreamToolResultsCtx(ctx context.Context, chatID, parentID, model string, results map[string][]map[string]string, opts StreamOpts, onDelta func(phase, content string)) (StreamResult, error) {
 	ts := time.Now().Unix()
 	fc := buildFeatureConfig(opts, false)
 
@@ -276,10 +292,10 @@ func (c *Client) StreamToolResults(chatID, parentID, model string, results map[s
 			},
 		},
 	}
-	return c.postCompletionStream(chatID, payload, onDelta)
+	return c.postCompletionStreamCtx(ctx, chatID, payload, onDelta)
 }
 
-func (c *Client) postCompletionStream(chatID string, payload map[string]any, onDelta func(phase, content string)) (StreamResult, error) {
+func (c *Client) postCompletionStreamCtx(ctx context.Context, chatID string, payload map[string]any, onDelta func(phase, content string)) (StreamResult, error) {
 	var res StreamResult
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -288,7 +304,7 @@ func (c *Client) postCompletionStream(chatID string, payload map[string]any, onD
 
 	var resp *http.Response
 	for attempt := 0; attempt < 2; attempt++ {
-		resp, err = c.DoStreamURL(http.MethodPost, BaseURL+"/api/v2/chat/completions?chat_id="+chatID, bytes.NewReader(raw))
+		resp, err = c.DoStreamURLCtx(ctx, http.MethodPost, BaseURL+"/api/v2/chat/completions?chat_id="+chatID, bytes.NewReader(raw))
 		if err != nil {
 			return res, err
 		}
@@ -296,7 +312,10 @@ func (c *Client) postCompletionStream(chatID string, payload map[string]any, onD
 			errBody, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if werr := extractWAFError(errBody); werr != nil {
-				if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+				if attempt == 0 && c.OnWAF != nil {
+					if wafErr := c.OnWAF(werr.URL); wafErr != nil {
+						return res, wafErr
+					}
 					continue
 				}
 				return res, werr
@@ -308,7 +327,10 @@ func (c *Client) postCompletionStream(chatID string, payload map[string]any, onD
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if werr := extractWAFError(body); werr != nil {
-				if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+				if attempt == 0 && c.OnWAF != nil {
+					if wafErr := c.OnWAF(werr.URL); wafErr != nil {
+						return res, wafErr
+					}
 					continue
 				}
 				return res, werr
@@ -433,8 +455,9 @@ func (c *Client) ListChats(page int) ([]ChatSummary, error) {
 }
 
 func resolveContent(m HistoryMessage) string {
-	if m.Content != "" {
-		return m.Content
+	var s string
+	if len(m.RawContent) > 0 && json.Unmarshal(m.RawContent, &s) == nil && s != "" {
+		return s
 	}
 	var ans, all strings.Builder
 	for _, item := range m.ContentList {

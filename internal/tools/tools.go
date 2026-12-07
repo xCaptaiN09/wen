@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -33,10 +34,19 @@ type ProcessInfo struct {
 	Duration  time.Duration
 }
 
+type undoEntry struct {
+	Path        string
+	Existed     bool
+	PrevContent []byte
+}
+
 var (
 	procMu     sync.Mutex
 	procs      []ProcessInfo
 	nextProcID int
+
+	undoMu    sync.Mutex
+	undoStack []undoEntry
 )
 
 func Processes() []ProcessInfo {
@@ -45,6 +55,46 @@ func Processes() []ProcessInfo {
 	out := make([]ProcessInfo, len(procs))
 	copy(out, procs)
 	return out
+}
+
+func UndoCount() int {
+	undoMu.Lock()
+	defer undoMu.Unlock()
+	return len(undoStack)
+}
+
+func pushUndo(path string, existed bool, prev []byte) {
+	undoMu.Lock()
+	defer undoMu.Unlock()
+	cp := make([]byte, len(prev))
+	copy(cp, prev)
+	undoStack = append(undoStack, undoEntry{
+		Path:        path,
+		Existed:     existed,
+		PrevContent: cp,
+	})
+}
+
+func UndoLast() (string, error) {
+	undoMu.Lock()
+	if len(undoStack) == 0 {
+		undoMu.Unlock()
+		return "", fmt.Errorf("nothing to undo")
+	}
+	entry := undoStack[len(undoStack)-1]
+	undoStack = undoStack[:len(undoStack)-1]
+	undoMu.Unlock()
+
+	if !entry.Existed {
+		if err := os.Remove(entry.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		return "removed created file " + entry.Path, nil
+	}
+	if err := os.WriteFile(entry.Path, entry.PrevContent, 0o644); err != nil {
+		return "", err
+	}
+	return "reverted " + entry.Path, nil
 }
 
 func startProcessRecord(command string) int {
@@ -165,6 +215,45 @@ func IsMutating(name string) bool {
 	}
 }
 
+func IsImageFile(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp":
+		return true
+	default:
+		return false
+	}
+}
+
+func ListProjectFiles(cwd string, max int) []string {
+	if max <= 0 {
+		max = 300
+	}
+	var files []string
+	_ = filepath.WalkDir(cwd, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "node_modules" || name == "dist" || name == "build" || name == "target" || name == ".venv" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, rerr := filepath.Rel(cwd, path)
+		if rerr != nil || rel == "." {
+			return nil
+		}
+		files = append(files, filepath.ToSlash(rel))
+		if len(files) >= max {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}
+
 func FormatCall(name string, rawParams json.RawMessage) string {
 	switch name {
 	case "run_shell":
@@ -217,6 +306,153 @@ func FormatCall(name string, rawParams json.RawMessage) string {
 	return strings.TrimSpace(string(rawParams))
 }
 
+type DiffLine struct {
+	Kind string // " ", "-", "+"
+	Old  int
+	New  int
+	Text string
+}
+
+func computeDiff(oldText, newText string) []DiffLine {
+	a := strings.Split(oldText, "\n")
+	b := strings.Split(newText, "\n")
+	if len(a) > 600 || len(b) > 600 {
+		var out []DiffLine
+		for i, l := range a {
+			if i >= 40 {
+				break
+			}
+			out = append(out, DiffLine{Kind: "-", Old: i + 1, Text: l})
+		}
+		for i, l := range b {
+			if i >= 40 {
+				break
+			}
+			out = append(out, DiffLine{Kind: "+", New: i + 1, Text: l})
+		}
+		return out
+	}
+
+	m, n := len(a), len(b)
+	dp := make([][]int, m+1)
+	for i := range dp {
+		dp[i] = make([]int, n+1)
+	}
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				dp[i][j] = dp[i+1][j+1] + 1
+			} else if dp[i+1][j] >= dp[i][j+1] {
+				dp[i][j] = dp[i+1][j]
+			} else {
+				dp[i][j] = dp[i][j+1]
+			}
+		}
+	}
+
+	var raw []DiffLine
+	i, j := 0, 0
+	for i < m && j < n {
+		if a[i] == b[j] {
+			raw = append(raw, DiffLine{Kind: " ", Old: i + 1, New: j + 1, Text: a[i]})
+			i++
+			j++
+		} else if dp[i+1][j] >= dp[i][j+1] {
+			raw = append(raw, DiffLine{Kind: "-", Old: i + 1, Text: a[i]})
+			i++
+		} else {
+			raw = append(raw, DiffLine{Kind: "+", New: j + 1, Text: b[j]})
+			j++
+		}
+	}
+	for i < m {
+		raw = append(raw, DiffLine{Kind: "-", Old: i + 1, Text: a[i]})
+		i++
+	}
+	for j < n {
+		raw = append(raw, DiffLine{Kind: "+", New: j + 1, Text: b[j]})
+		j++
+	}
+
+	keep := make([]bool, len(raw))
+	const ctxLines = 2
+	for idx, l := range raw {
+		if l.Kind != " " {
+			start := idx - ctxLines
+			if start < 0 {
+				start = 0
+			}
+			end := idx + ctxLines
+			if end >= len(raw) {
+				end = len(raw) - 1
+			}
+			for k := start; k <= end; k++ {
+				keep[k] = true
+			}
+		}
+	}
+
+	var filtered []DiffLine
+	lastKept := -1
+	for idx, l := range raw {
+		if !keep[idx] {
+			continue
+		}
+		if lastKept != -1 && idx > lastKept+1 {
+			filtered = append(filtered, DiffLine{Kind: "@", Text: "..."})
+		}
+		filtered = append(filtered, l)
+		lastKept = idx
+	}
+	return filtered
+}
+
+func PreviewDiff(cwd, name string, rawParams json.RawMessage) (string, []DiffLine) {
+	switch name {
+	case "edit_file":
+		var p struct {
+			Path      string `json:"path"`
+			OldString string `json:"old_string"`
+			NewString string `json:"new_string"`
+		}
+		if json.Unmarshal(rawParams, &p) != nil || p.OldString == "" {
+			return "", nil
+		}
+		target := resolvePath(cwd, p.Path)
+		data, err := os.ReadFile(target)
+		if err != nil {
+			return "", nil
+		}
+		src := string(data)
+		if strings.Count(src, p.OldString) != 1 {
+			return "", nil
+		}
+		updated := strings.Replace(src, p.OldString, p.NewString, 1)
+		return p.Path, computeDiff(src, updated)
+
+	case "write_file":
+		var p struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(rawParams, &p) != nil {
+			return "", nil
+		}
+		target := resolvePath(cwd, p.Path)
+		oldData, err := os.ReadFile(target)
+		if err == nil {
+			return p.Path, computeDiff(string(oldData), p.Content)
+		}
+		lines := strings.Split(p.Content, "\n")
+		var out []DiffLine
+		for i, l := range lines {
+			out = append(out, DiffLine{Kind: "+", New: i + 1, Text: l})
+		}
+		return p.Path, out
+	}
+	return "", nil
+}
+
 func resolvePath(cwd, p string) string {
 	if p == "" {
 		return cwd
@@ -232,6 +468,47 @@ func truncate(s string) string {
 		return s
 	}
 	return s[:maxOutputBytes] + fmt.Sprintf("\n... [truncated %d bytes]", len(s)-maxOutputBytes)
+}
+
+func RunShellCommand(cwd, command string) (string, bool) {
+	recID := startProcessRecord(command)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "bash", "-c", command)
+	cmd.Dir = cwd
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	if err := cmd.Start(); err != nil {
+		finishProcessRecord(recID, "error", -1)
+		return "error: " + err.Error(), true
+	}
+	if cmd.Process != nil {
+		setProcessPID(recID, cmd.Process.Pid)
+	}
+	err := cmd.Wait()
+	out := strings.TrimSpace(buf.String())
+	if ctx.Err() == context.DeadlineExceeded {
+		finishProcessRecord(recID, "timeout", -1)
+		return truncate(out + "\nerror: command timed out after 30s"), true
+	}
+	if err != nil {
+		code := 1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		}
+		finishProcessRecord(recID, "error", code)
+		if out == "" {
+			return "error: " + err.Error(), true
+		}
+		return truncate(out + "\nexit: " + err.Error()), true
+	}
+	finishProcessRecord(recID, "done", 0)
+	if out == "" {
+		return "(no output)", false
+	}
+	return truncate(out), false
 }
 
 func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
@@ -276,12 +553,15 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 			return "error: invalid params: " + err.Error(), true
 		}
 		target := resolvePath(cwd, p.Path)
+		prev, rerr := os.ReadFile(target)
+		existed := rerr == nil
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return "error: " + err.Error(), true
 		}
 		if err := os.WriteFile(target, []byte(p.Content), 0o644); err != nil {
 			return "error: " + err.Error(), true
 		}
+		pushUndo(target, existed, prev)
 		return fmt.Sprintf("wrote %d bytes to %s", len(p.Content), p.Path), false
 
 	case "edit_file":
@@ -313,6 +593,7 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 		if err := os.WriteFile(target, []byte(updated), 0o644); err != nil {
 			return "error: " + err.Error(), true
 		}
+		pushUndo(target, true, data)
 		return "edited " + p.Path, false
 
 	case "list_dir":
@@ -424,44 +705,7 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return "error: invalid params: " + err.Error(), true
 		}
-		recID := startProcessRecord(p.Command)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "bash", "-c", p.Command)
-		cmd.Dir = cwd
-		var buf bytes.Buffer
-		cmd.Stdout = &buf
-		cmd.Stderr = &buf
-		if err := cmd.Start(); err != nil {
-			finishProcessRecord(recID, "error", -1)
-			return "error: " + err.Error(), true
-		}
-		if cmd.Process != nil {
-			setProcessPID(recID, cmd.Process.Pid)
-		}
-		err := cmd.Wait()
-		out := strings.TrimSpace(buf.String())
-		if ctx.Err() == context.DeadlineExceeded {
-			finishProcessRecord(recID, "timeout", -1)
-			return truncate(out + "\nerror: command timed out after 30s"), true
-		}
-		if err != nil {
-			code := 1
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				code = exitErr.ExitCode()
-			}
-			finishProcessRecord(recID, "error", code)
-			if out == "" {
-				return "error: " + err.Error(), true
-			}
-			return truncate(out + "\nexit: " + err.Error()), true
-		}
-		finishProcessRecord(recID, "done", 0)
-		if out == "" {
-			return "(no output)", false
-		}
-		return truncate(out), false
+		return RunShellCommand(cwd, p.Command)
 
 	default:
 		return "error: unknown tool " + name, true

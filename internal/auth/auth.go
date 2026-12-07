@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,6 +16,26 @@ import (
 	"github.com/xCaptaiN09/wen/internal/config"
 )
 
+func readStdinLine() string {
+	var buf []byte
+	var b [1]byte
+	for {
+		n, err := os.Stdin.Read(b[:])
+		if n > 0 {
+			if b[0] == '\n' {
+				break
+			}
+			if b[0] != '\r' {
+				buf = append(buf, b[0])
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return strings.TrimSpace(string(buf))
+}
+
 func freePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -26,7 +45,7 @@ func freePort() (int, error) {
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-func launchChromium(targetURL string) (*exec.Cmd, int, error) {
+func launchChromium(targetURL string, debug, headless bool) (*exec.Cmd, int, error) {
 	cfgDir, err := config.Dir()
 	if err != nil {
 		return nil, 0, err
@@ -38,19 +57,25 @@ func launchChromium(targetURL string) (*exec.Cmd, int, error) {
 		bin = found
 	}
 
-	port, err := freePort()
-	if err != nil {
-		return nil, 0, fmt.Errorf("pick port: %w", err)
-	}
-
-	cmd := exec.Command(
-		bin,
-		"--user-data-dir="+browserDir,
-		fmt.Sprintf("--remote-debugging-port=%d", port),
+	args := []string{
+		"--user-data-dir=" + browserDir,
 		"--no-first-run",
 		"--no-default-browser-check",
-		targetURL,
-	)
+	}
+	port := 0
+	if debug {
+		port, err = freePort()
+		if err != nil {
+			return nil, 0, fmt.Errorf("pick port: %w", err)
+		}
+		args = append(args, fmt.Sprintf("--remote-debugging-port=%d", port))
+	}
+	if headless {
+		args = append(args, "--headless=new")
+	}
+	args = append(args, targetURL)
+
+	cmd := exec.Command(bin, args...)
 	if err := cmd.Start(); err != nil {
 		return nil, 0, fmt.Errorf("launch chromium: %w", err)
 	}
@@ -108,13 +133,13 @@ func connectDebugger(cmd *exec.Cmd, port int) (*rod.Browser, *rod.Page, error) {
 }
 
 func Login() (*config.Session, error) {
-	cmd, port, err := launchChromium("https://chat.qwen.ai")
+	cmd, port, err := launchChromium("https://chat.qwen.ai", true, false)
 	if err != nil {
 		return nil, err
 	}
 
-	fmt.Print("Log in to Qwen Chat in Chromium, then press Enter here...")
-	bufio.NewScanner(os.Stdin).Scan()
+	fmt.Print("Log in to Qwen Chat in Chromium (send a test message if needed), then press Enter here...")
+	readStdinLine()
 
 	browser, page, err := connectDebugger(cmd, port)
 	if err != nil {
@@ -169,54 +194,51 @@ func Login() (*config.Session, error) {
 	return sess, nil
 }
 
-func SolveCaptcha(punishURL string, sess *config.Session) error {
-	cmd, port, err := launchChromium(punishURL)
+func SolveCaptcha(_ string, sess *config.Session) error {
+	cmd, _, err := launchChromium("https://chat.qwen.ai", false, false)
 	if err != nil {
 		return err
 	}
 
-	browser, page, err := connectDebugger(cmd, port)
-	if err != nil {
-		return err
-	}
-
-	prevX5 := ""
-	if sess.Cookies != nil {
-		prevX5 = sess.Cookies["x5sec"]
-	}
-
-	deadline := time.Now().Add(2 * time.Minute)
-	for time.Now().Before(deadline) {
-		cookies, err := page.Cookies([]string{"https://chat.qwen.ai"})
-		if err != nil {
-			_ = browser.Close()
-			_ = cmd.Wait()
-			return fmt.Errorf("browser closed before captcha solved: %w", err)
-		}
-		var newX5 string
-		for _, ck := range cookies {
-			if ck.Name == "x5sec" {
-				newX5 = ck.Value
-				break
-			}
-		}
-		if newX5 != "" && newX5 != prevX5 {
-			if sess.Cookies == nil {
-				sess.Cookies = make(map[string]string, len(cookies))
-			}
-			for _, ck := range cookies {
-				if ck.Value != "" {
-					sess.Cookies[ck.Name] = ck.Value
-				}
-			}
-			_ = browser.Close()
-			_ = cmd.Wait()
-			return config.SaveSession(sess)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	_ = browser.Close()
+	fmt.Fprintln(os.Stderr, "Send a quick message in chat.qwen.ai (solve any slider if prompted), then close Chromium.")
 	_ = cmd.Wait()
-	return fmt.Errorf("timed out waiting for captcha x5sec cookie")
+
+	dCmd, port, err := launchChromium("about:blank", true, true)
+	if err != nil {
+		return err
+	}
+
+	browser, page, err := connectDebugger(dCmd, port)
+	if err != nil {
+		return err
+	}
+
+	cookies, err := page.Cookies([]string{"https://chat.qwen.ai"})
+	if uaRes, uerr := page.Eval("() => navigator.userAgent"); uerr == nil {
+		if ua := strings.ReplaceAll(uaRes.Value.Str(), "HeadlessChrome/", "Chrome/"); ua != "" {
+			sess.UserAgent = ua
+		}
+	}
+	_ = browser.Close()
+	_ = dCmd.Wait()
+	if err != nil {
+		return fmt.Errorf("read cookies after captcha: %w", err)
+	}
+
+	var newX5 string
+	if sess.Cookies == nil {
+		sess.Cookies = make(map[string]string, len(cookies))
+	}
+	for _, ck := range cookies {
+		if ck.Name == "x5sec" {
+			newX5 = ck.Value
+		}
+		if ck.Value != "" {
+			sess.Cookies[ck.Name] = ck.Value
+		}
+	}
+	if newX5 == "" {
+		return fmt.Errorf("x5sec cookie missing; send a message in chat.qwen.ai before closing")
+	}
+	return config.SaveSession(sess)
 }
