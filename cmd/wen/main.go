@@ -1983,6 +1983,10 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 						sess.SelectedModel = model
 						_ = config.SaveSession(sess)
 						fmt.Printf("model switched to %s\n", amber(model))
+						if cid, err := c.CreateChat(model); err == nil {
+							chatID = cid
+							parentID = ""
+						}
 					}
 					break
 				}
@@ -2000,6 +2004,10 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 				sess.SelectedModel = model
 				_ = config.SaveSession(sess)
 				fmt.Printf("model switched to %s\n", amber(model))
+					if cid, err := c.CreateChat(model); err == nil {
+						chatID = cid
+						parentID = ""
+					}
 			case "/new":
 				cid, cerr := c.CreateChat(model)
 				if cerr != nil {
