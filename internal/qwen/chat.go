@@ -52,9 +52,10 @@ type StreamResult struct {
 }
 
 type StreamOpts struct {
-	Instructions string
-	LocalMCP     map[string]any
-	Thinking     bool
+	Instructions   string
+	LocalMCP       map[string]any
+	ThinkingMode   string // "fast", "auto", "think"
+	ThinkingFormat string
 }
 
 type WAFError struct {
@@ -65,7 +66,7 @@ func (e *WAFError) Error() string {
 	return "WAF captcha required: " + e.URL
 }
 
-func extractWAFError(body []byte) error {
+func extractWAFError(body []byte) *WAFError {
 	var top struct {
 		URL  string `json:"url"`
 		Data struct {
@@ -124,6 +125,29 @@ func parseAPIError(raw json.RawMessage) string {
 	return string(raw)
 }
 
+func buildFeatureConfig(opts StreamOpts, includeMCP bool) map[string]any {
+	mode := strings.ToLower(strings.TrimSpace(opts.ThinkingMode))
+	thinkingEnabled := mode == "think" || mode == "auto" || mode == "on"
+	fc := map[string]any{
+		"thinking_enabled": thinkingEnabled,
+		"output_schema":    "phase",
+		"research_mode":    "normal",
+	}
+	if thinkingEnabled {
+		fc["auto_thinking"] = mode == "auto"
+		if opts.ThinkingFormat != "" {
+			fc["thinking_format"] = opts.ThinkingFormat
+		}
+	}
+	if opts.Instructions != "" {
+		fc["instructions"] = opts.Instructions
+	}
+	if includeMCP && len(opts.LocalMCP) > 0 {
+		fc["local_mcp"] = opts.LocalMCP
+	}
+	return fc
+}
+
 func (c *Client) CreateChat(model string) (string, error) {
 	payload := map[string]any{
 		"title":     "New Chat",
@@ -136,21 +160,30 @@ func (c *Client) CreateChat(model string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resp, err := c.DoURL(http.MethodPost, BaseURL+"/api/v2/chats/new", bytes.NewReader(raw))
-	if err != nil {
-		return "", err
+
+	var body []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err := c.DoURL(http.MethodPost, BaseURL+"/api/v2/chats/new", bytes.NewReader(raw))
+		if err != nil {
+			return "", err
+		}
+		body, err = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return "", err
+		}
+		if werr := extractWAFError(body); werr != nil {
+			if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+				continue
+			}
+			return "", werr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("POST /api/v2/chats/new returned %d: %s", resp.StatusCode, string(body))
+		}
+		break
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if werr := extractWAFError(body); werr != nil {
-		return "", werr
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("POST /api/v2/chats/new returned %d: %s", resp.StatusCode, string(body))
-	}
+
 	var env struct {
 		Success bool            `json:"success"`
 		Data    json.RawMessage `json:"data"`
@@ -179,17 +212,7 @@ func (c *Client) StreamTurn(chatID, parentID, model, prompt string, opts StreamO
 		pPtr = &parentID
 	}
 	ts := time.Now().Unix()
-	fc := map[string]any{
-		"thinking_enabled": opts.Thinking,
-		"output_schema":    "phase",
-		"research_mode":    "normal",
-	}
-	if opts.Instructions != "" {
-		fc["instructions"] = opts.Instructions
-	}
-	if len(opts.LocalMCP) > 0 {
-		fc["local_mcp"] = opts.LocalMCP
-	}
+	fc := buildFeatureConfig(opts, true)
 
 	payload := map[string]any{
 		"stream":             true,
@@ -227,14 +250,7 @@ func (c *Client) StreamTurn(chatID, parentID, model, prompt string, opts StreamO
 
 func (c *Client) StreamToolResults(chatID, parentID, model string, results map[string][]map[string]string, opts StreamOpts, onDelta func(phase, content string)) (StreamResult, error) {
 	ts := time.Now().Unix()
-	fc := map[string]any{
-		"thinking_enabled": opts.Thinking,
-		"output_schema":    "phase",
-		"research_mode":    "normal",
-	}
-	if opts.Instructions != "" {
-		fc["instructions"] = opts.Instructions
-	}
+	fc := buildFeatureConfig(opts, false)
 
 	payload := map[string]any{
 		"stream":             true,
@@ -270,35 +286,45 @@ func (c *Client) postCompletionStream(chatID string, payload map[string]any, onD
 		return res, err
 	}
 
-	resp, err := c.DoStreamURL(http.MethodPost, BaseURL+"/api/v2/chat/completions?chat_id="+chatID, bytes.NewReader(raw))
-	if err != nil {
-		return res, err
+	var resp *http.Response
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err = c.DoStreamURL(http.MethodPost, BaseURL+"/api/v2/chat/completions?chat_id="+chatID, bytes.NewReader(raw))
+		if err != nil {
+			return res, err
+		}
+		if resp.StatusCode != http.StatusOK {
+			errBody, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if werr := extractWAFError(errBody); werr != nil {
+				if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+					continue
+				}
+				return res, werr
+			}
+			return res, fmt.Errorf("POST /api/v2/chat/completions returned %d: %s", resp.StatusCode, string(errBody))
+		}
+		ct := resp.Header.Get("Content-Type")
+		if !strings.Contains(ct, "text/event-stream") {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if werr := extractWAFError(body); werr != nil {
+				if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+					continue
+				}
+				return res, werr
+			}
+			var env struct {
+				Success bool            `json:"success"`
+				Data    json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(body, &env); err == nil && !env.Success {
+				return res, fmt.Errorf("completion failed: %s", parseAPIError(env.Data))
+			}
+			return res, fmt.Errorf("unexpected content-type %q: %s", ct, string(body))
+		}
+		break
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		errBody, _ := io.ReadAll(resp.Body)
-		if werr := extractWAFError(errBody); werr != nil {
-			return res, werr
-		}
-		return res, fmt.Errorf("POST /api/v2/chat/completions returned %d: %s", resp.StatusCode, string(errBody))
-	}
-
-	ct := resp.Header.Get("Content-Type")
-	if !strings.Contains(ct, "text/event-stream") {
-		body, _ := io.ReadAll(resp.Body)
-		if werr := extractWAFError(body); werr != nil {
-			return res, werr
-		}
-		var env struct {
-			Success bool            `json:"success"`
-			Data    json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal(body, &env); err == nil && !env.Success {
-			return res, fmt.Errorf("completion failed: %s", parseAPIError(env.Data))
-		}
-		return res, fmt.Errorf("unexpected content-type %q: %s", ct, string(body))
-	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)

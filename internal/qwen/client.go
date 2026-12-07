@@ -35,6 +35,7 @@ type Client struct {
 	mu         sync.Mutex
 	cookieMu   sync.Mutex
 	version    string
+	OnWAF      func(punishURL string) error
 }
 
 type Model struct {
@@ -44,6 +45,8 @@ type Model struct {
 		Meta struct {
 			ShortDescription string `json:"short_description"`
 			MaxContextLength int    `json:"max_context_length"`
+			AutoThinking     bool   `json:"auto_thinking"`
+			ThinkingFormat   string `json:"thinking_format"`
 			Capabilities     struct {
 				Vision   bool `json:"vision"`
 				Thinking bool `json:"thinking"`
@@ -324,13 +327,25 @@ func (c *Client) DoStreamURL(method, fullURL string, body io.Reader) (*http.Resp
 }
 
 func (c *Client) GetRaw(path string) (int, []byte, error) {
-	resp, err := c.DoURL(http.MethodGet, BaseURL+path, nil)
-	if err != nil {
-		return 0, nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err := c.DoURL(http.MethodGet, BaseURL+path, nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		data, rerr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if rerr != nil {
+			return resp.StatusCode, nil, rerr
+		}
+		if werr := extractWAFError(data); werr != nil {
+			if attempt == 0 && c.OnWAF != nil && c.OnWAF(werr.URL) == nil {
+				continue
+			}
+			return resp.StatusCode, data, werr
+		}
+		return resp.StatusCode, data, nil
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, data, err
+	return 0, nil, fmt.Errorf("unexpected retry termination")
 }
 
 func (c *Client) Models() ([]Model, error) {
