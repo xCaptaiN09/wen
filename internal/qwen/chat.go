@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,14 +21,14 @@ type ChatSummary struct {
 }
 
 type HistoryMessage struct {
-	ID          string   `json:"id"`
-	Role        string   `json:"role"`
+	ID          string          `json:"id"`
+	Role        string          `json:"role"`
 	RawContent  json.RawMessage `json:"content"`
 	Content     string          `json:"-"`
-	Models      []string `json:"models"`
-	ParentID    *string  `json:"parentId"`
-	ChildrenIDs []string `json:"childrenIds"`
-	Timestamp   int64    `json:"timestamp"`
+	Models      []string        `json:"models"`
+	ParentID    *string         `json:"parentId"`
+	ChildrenIDs []string        `json:"childrenIds"`
+	Timestamp   int64           `json:"timestamp"`
 	ContentList []struct {
 		Content string `json:"content"`
 		Phase   string `json:"phase"`
@@ -96,10 +97,13 @@ type apiErrorData struct {
 	ErrorMessage string `json:"errorMessage"`
 }
 
-func parseAPIError(raw json.RawMessage) string {
+func parseAPIError(raw json.RawMessage) error {
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil && s != "" {
-		return s
+		if isUnauthorized(s) {
+			return errUnauthorized
+		}
+		return errors.New(s)
 	}
 	var e apiErrorData
 	if err := json.Unmarshal(raw, &e); err == nil {
@@ -114,17 +118,29 @@ func parseAPIError(raw json.RawMessage) string {
 		if msg == "" {
 			msg = e.ErrorMessage
 		}
+		if isUnauthorized(code) || isUnauthorized(msg) {
+			return errUnauthorized
+		}
 		if code != "" && msg != "" {
-			return code + ": " + msg
+			return errors.New(code + ": " + msg)
 		}
 		if code != "" {
-			return code
+			return errors.New(code)
 		}
 		if msg != "" {
-			return msg
+			return errors.New(msg)
 		}
 	}
-	return string(raw)
+	return errors.New(string(raw))
+}
+
+func isUnauthorized(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "unauthorized", "401", "401 unauthorized":
+		return true
+	default:
+		return false
+	}
 }
 
 func buildFeatureConfig(opts StreamOpts, includeMCP bool) map[string]any {
@@ -197,7 +213,7 @@ func (c *Client) CreateChat(model string) (string, error) {
 		return "", err
 	}
 	if !env.Success {
-		return "", fmt.Errorf("create chat failed: %s", parseAPIError(env.Data))
+		return "", fmt.Errorf("create chat failed: %w", parseAPIError(env.Data))
 	}
 	var d struct {
 		ID string `json:"id"`
@@ -340,7 +356,7 @@ func (c *Client) postCompletionStreamCtx(ctx context.Context, chatID string, pay
 				Data    json.RawMessage `json:"data"`
 			}
 			if err := json.Unmarshal(body, &env); err == nil && !env.Success {
-				return res, fmt.Errorf("completion failed: %s", parseAPIError(env.Data))
+				return res, fmt.Errorf("completion failed: %w", parseAPIError(env.Data))
 			}
 			return res, fmt.Errorf("unexpected content-type %q: %s", ct, string(body))
 		}
@@ -393,17 +409,17 @@ func (c *Client) postCompletionStreamCtx(ctx context.Context, chatID string, pay
 			res.ResponseID = frame.ResponseID
 		}
 		if len(frame.Error) > 0 && string(frame.Error) != "null" {
-			return res, fmt.Errorf("stream error: %s", parseAPIError(frame.Error))
+			return res, fmt.Errorf("stream error: %w", parseAPIError(frame.Error))
 		}
 		if frame.Success != nil && !*frame.Success {
-			return res, fmt.Errorf("stream failed: %s", parseAPIError(frame.Data))
+			return res, fmt.Errorf("stream failed: %w", parseAPIError(frame.Data))
 		}
 		if len(frame.Choices) == 0 {
 			continue
 		}
 		d := frame.Choices[0].Delta
 		if len(d.Error) > 0 && string(d.Error) != "null" {
-			return res, fmt.Errorf("stream error: %s", parseAPIError(d.Error))
+			return res, fmt.Errorf("stream error: %w", parseAPIError(d.Error))
 		}
 		if d.Extra != nil && len(d.Extra.LocalMCP) > 0 {
 			for srv, calls := range d.Extra.LocalMCP {
@@ -445,7 +461,7 @@ func (c *Client) ListChats(page int) ([]ChatSummary, error) {
 		return nil, err
 	}
 	if !env.Success {
-		return nil, fmt.Errorf("list chats failed: %s", parseAPIError(env.Data))
+		return nil, fmt.Errorf("list chats failed: %w", parseAPIError(env.Data))
 	}
 	var chats []ChatSummary
 	if err := json.Unmarshal(env.Data, &chats); err != nil {
@@ -458,6 +474,21 @@ func resolveContent(m HistoryMessage) string {
 	var s string
 	if len(m.RawContent) > 0 && json.Unmarshal(m.RawContent, &s) == nil && s != "" {
 		return s
+	}
+	var parts []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(m.RawContent, &parts) == nil {
+		var text []string
+		for _, part := range parts {
+			if part.Type == "text" && part.Text != "" {
+				text = append(text, part.Text)
+			}
+		}
+		if len(text) > 0 {
+			return strings.Join(text, "\n")
+		}
 	}
 	var ans, all strings.Builder
 	for _, item := range m.ContentList {
@@ -491,7 +522,7 @@ func (c *Client) GetChat(chatID string) (*ChatDetail, error) {
 		return nil, err
 	}
 	if !env.Success {
-		return nil, fmt.Errorf("get chat failed: %s", parseAPIError(env.Data))
+		return nil, fmt.Errorf("get chat failed: %w", parseAPIError(env.Data))
 	}
 
 	var detail struct {
@@ -511,10 +542,20 @@ func (c *Client) GetChat(chatID string) (*ChatDetail, error) {
 
 	msgs := detail.Chat.History.Messages
 	leafID := detail.Chat.History.CurrentID
-	if leafID == "" || msgs[leafID].ID == "" {
+	if _, ok := msgs[leafID]; leafID == "" || !ok {
+		leafID = ""
+		parents := make(map[string]bool)
+		for _, m := range msgs {
+			if m.ParentID != nil {
+				parents[*m.ParentID] = true
+			}
+		}
 		var bestTS int64
 		for id, m := range msgs {
-			if len(m.ChildrenIDs) == 0 && m.Timestamp >= bestTS {
+			if parents[id] || len(m.ChildrenIDs) != 0 {
+				continue
+			}
+			if leafID == "" || m.Timestamp > bestTS || (m.Timestamp == bestTS && id > leafID) {
 				bestTS = m.Timestamp
 				leafID = id
 			}

@@ -6,7 +6,7 @@ Terminal coding agent written in Go.
 
 ## Requirements
 
-- Go 1.24+
+- Go 1.27.4+
 - Chromium (for session login)
 - `wl-paste` (optional, for Wayland clipboard image paste)
 
@@ -19,12 +19,14 @@ install -Dm755 wen ~/.local/bin/wen
 
 ## Usage
 
-Authenticate once, then start an interactive session:
+Sign in, then start an interactive session:
 
 ```sh
 wen login
 wen
 ```
+
+If the service rejects a saved session with HTTP 401, run `wen login` again.
 
 ### CLI Commands and Flags
 

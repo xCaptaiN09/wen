@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,7 +35,10 @@ const (
 	defaultVersion = "0.3.57"
 )
 
-var verRe = regexp.MustCompile(`qwen-chat-fe/([0-9.]+)/`)
+var (
+	verRe           = regexp.MustCompile(`qwen-chat-fe/([0-9.]+)/`)
+	errUnauthorized = errors.New("Qwen rejected the saved session (401 Unauthorized). Run wen login and try again")
+)
 
 type Client struct {
 	http       *http.Client
@@ -221,8 +225,11 @@ func (c *Client) Refresh() error {
 	if err != nil {
 		return err
 	}
-	c.captureCookies(resp)
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errUnauthorized
+	}
+	c.captureCookies(resp)
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
@@ -241,7 +248,13 @@ func (c *Client) Refresh() error {
 		return err
 	}
 	if out.Data.AccessToken == "" {
-		return fmt.Errorf("empty access_token in refresh response: %s", string(data))
+		var failure struct {
+			Data json.RawMessage `json:"data"`
+		}
+		if json.Unmarshal(data, &failure) == nil && errors.Is(parseAPIError(failure.Data), errUnauthorized) {
+			return errUnauthorized
+		}
+		return errors.New("empty access_token in refresh response")
 	}
 
 	c.cookieMu.Lock()
@@ -324,11 +337,7 @@ func (c *Client) DoURL(method, fullURL string, body io.Reader) (*http.Response, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.http.Do(req)
-	if err == nil {
-		c.captureCookies(resp)
-	}
-	return resp, err
+	return c.checkResponse(c.http.Do(req))
 }
 
 func (c *Client) DoStreamURL(method, fullURL string, body io.Reader) (*http.Response, error) {
@@ -342,14 +351,25 @@ func (c *Client) DoStreamURLCtx(ctx context.Context, method, fullURL string, bod
 	}
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("X-Accel-Buffering", "no")
-	resp, err := c.streamHTTP.Do(req)
-	if err == nil {
-		c.captureCookies(resp)
+	return c.checkResponse(c.streamHTTP.Do(req))
+}
+
+func (c *Client) checkResponse(resp *http.Response, err error) (*http.Response, error) {
+	if err != nil {
+		return nil, err
 	}
-	return resp, err
+	if resp.StatusCode == http.StatusUnauthorized {
+		resp.Body.Close()
+		return nil, errUnauthorized
+	}
+	c.captureCookies(resp)
+	return resp, nil
 }
 
 func (c *Client) GetRaw(path string) (int, []byte, error) {
+	if !strings.HasPrefix(path, "/") {
+		return 0, nil, errors.New("request path must start with /")
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		resp, err := c.DoURL(http.MethodGet, BaseURL+path, nil)
 		if err != nil {
@@ -517,6 +537,9 @@ func (c *Client) UploadImage(ctx context.Context, path string) (*UploadedFile, e
 	for _, ep := range []string{"/api/v2/files/getstsToken", "/api/v1/files/getstsToken"} {
 		resp, err := c.DoURL(http.MethodPost, BaseURL+ep, bytes.NewReader(reqBody))
 		if err != nil {
+			if errors.Is(err, errUnauthorized) {
+				return nil, err
+			}
 			lastErr = err
 			continue
 		}

@@ -183,11 +183,13 @@ func Login() (*config.Session, error) {
 		return nil, fmt.Errorf("no session token found (cookies seen: %v)", cookieNames)
 	}
 
-	sess := &config.Session{
-		Token:     token,
-		Cookies:   cookieMap,
-		UserAgent: ua,
+	sess, err := config.LoadSession()
+	if err != nil {
+		sess = &config.Session{}
 	}
+	sess.Token = token
+	sess.Cookies = cookieMap
+	sess.UserAgent = ua
 	if err := config.SaveSession(sess); err != nil {
 		return nil, fmt.Errorf("save session: %w", err)
 	}

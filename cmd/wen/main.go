@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -832,6 +833,21 @@ func tryResolveDroppedPath(raw string) (string, bool) {
 	return s, true
 }
 
+type imageAttachments struct {
+	paths     []string
+	clipboard map[string]bool
+}
+
+func (a *imageAttachments) removeFrom(index int) {
+	for _, path := range a.paths[index:] {
+		if a.clipboard[path] {
+			_ = os.Remove(path)
+			delete(a.clipboard, path)
+		}
+	}
+	a.paths = a.paths[:index]
+}
+
 func readClipboardImage() (string, error) {
 	if _, err := exec.LookPath("wl-paste"); err != nil {
 		return "", fmt.Errorf("wl-paste not installed")
@@ -864,11 +880,17 @@ func readClipboardImage() (string, error) {
 	if err != nil || len(data) == 0 {
 		return "", fmt.Errorf("failed reading clipboard image")
 	}
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("wen-clip-%d%s", time.Now().UnixNano(), ext))
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp("", "wen-clip-*"+ext)
+	if err != nil {
 		return "", err
 	}
-	return tmp, nil
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
 }
 
 func readClipboardText() string {
@@ -882,7 +904,7 @@ func readClipboardText() string {
 	return string(out)
 }
 
-func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached *[]string) (string, error) {
+func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached *imageAttachments) (string, error) {
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		line, err := stdin.ReadString('\n')
 		return strings.TrimSpace(line), err
@@ -975,9 +997,9 @@ func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached 
 		} else if statusNotice != "" {
 			fmt.Printf("\r\n\033[2K  %s", amber(statusNotice))
 			popupCount = 1
-		} else if len(*attached) > 0 {
-			names := make([]string, 0, len(*attached))
-			for i, p := range *attached {
+		} else if len(attached.paths) > 0 {
+			names := make([]string, 0, len(attached.paths))
+			for i, p := range attached.paths {
 				names = append(names, fmt.Sprintf("#%d %s", i+1, filepath.Base(p)))
 			}
 			fmt.Printf("\r\n\033[2K  %s %s", darkPill("img"), muted(strings.Join(names, ", ")+"  (Ctrl+X to remove)"))
@@ -1001,7 +1023,7 @@ func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached 
 		}
 	}
 
-	if len(*attached) > 0 {
+	if len(attached.paths) > 0 {
 		redraw()
 	} else {
 		fmt.Print(orangeBold("❯ "))
@@ -1067,7 +1089,7 @@ func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached 
 		case "paste-start":
 			pasted := readBracketedPaste(fd)
 			if imgPath, ok := tryResolveDroppedPath(pasted); ok {
-				*attached = append(*attached, imgPath)
+				attached.paths = append(attached.paths, imgPath)
 				statusNotice = "attached image: " + filepath.Base(imgPath)
 			} else if pasted != "" {
 				insertText(pasted)
@@ -1076,11 +1098,11 @@ func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached 
 			redraw()
 
 		case "ctrl-x":
-			if len(*attached) > 0 {
-				removed := (*attached)[len(*attached)-1]
-				*attached = (*attached)[:len(*attached)-1]
-				if len(*attached) > 0 {
-					statusNotice = fmt.Sprintf("removed %s (%d left)", filepath.Base(removed), len(*attached))
+			if last := len(attached.paths) - 1; last >= 0 {
+				removed := attached.paths[last]
+				attached.removeFrom(last)
+				if last > 0 {
+					statusNotice = fmt.Sprintf("removed %s (%d left)", filepath.Base(removed), last)
 				} else {
 					statusNotice = "removed " + filepath.Base(removed)
 				}
@@ -1092,11 +1114,12 @@ func readPromptLine(stdin *bufio.Reader, cwd string, history []string, attached 
 		case "ctrl-v":
 			imgPath, ierr := readClipboardImage()
 			if ierr == nil && imgPath != "" {
-				*attached = append(*attached, imgPath)
+				attached.paths = append(attached.paths, imgPath)
+				attached.clipboard[imgPath] = true
 				statusNotice = "pasted clipboard image: " + filepath.Base(imgPath)
 			} else if txt := readClipboardText(); txt != "" {
 				if p, ok := tryResolveDroppedPath(txt); ok {
-					*attached = append(*attached, p)
+					attached.paths = append(attached.paths, p)
 					statusNotice = "attached image: " + filepath.Base(p)
 				} else {
 					insertText(txt)
@@ -1571,15 +1594,10 @@ func pickChat(c *qwen.Client) (string, error) {
 	return chosen, nil
 }
 
-func printThreadTail(detail *qwen.ChatDetail) {
+func printThread(detail *qwen.ChatDetail) {
 	fmt.Printf("%s %s (%s) [%s]\n", orangeBold("Resuming"), detail.ID, detail.Title, strings.Join(detail.Models, ","))
-	start := 0
-	if len(detail.Thread) > 6 {
-		start = len(detail.Thread) - 6
-		fmt.Println(muted(fmt.Sprintf("... (%d earlier messages omitted)", start)))
-	}
-	for _, m := range detail.Thread[start:] {
-		if m.Role == "function" || strings.TrimSpace(m.Content) == "" {
+	for _, m := range detail.Thread {
+		if m.Role == "function" || m.Role == "tool" || strings.TrimSpace(m.Content) == "" {
 			continue
 		}
 		fmt.Printf("\n%s\n%s\n", orangeBold("["+m.Role+"]"), cream(m.Content))
@@ -1649,7 +1667,7 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 		printBanner(cwd, model, effort, chatID, showThink, autoApprove)
 		if resumeDetail != nil {
 			fmt.Println()
-			printThreadTail(resumeDetail)
+			printThread(resumeDetail)
 		}
 		defer func() {
 			if chatID != "" {
@@ -1666,25 +1684,26 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 	}
 	stdin := bufio.NewReader(os.Stdin)
 	var history []string
-	var attached []string
+	attached := imageAttachments{clipboard: make(map[string]bool)}
+	defer attached.removeFrom(0)
 	turns := 0
 
 	send := func(prompt string) error {
-		expanded := expandAtMentions(cwd, prompt, &attached)
+		expanded := expandAtMentions(cwd, prompt, &attached.paths)
 		var uploaded []qwen.UploadedFile
-		if len(attached) > 0 {
-			sp := newSpinner(fmt.Sprintf("uploading %d image(s)...", len(attached)))
-			for _, imgPath := range attached {
+		if len(attached.paths) > 0 {
+			sp := newSpinner(fmt.Sprintf("uploading %d image(s)...", len(attached.paths)))
+			for _, imgPath := range attached.paths {
 				uf, uerr := c.UploadImage(context.Background(), imgPath)
 				if uerr != nil {
 					sp.Stop()
-					attached = nil
+					attached.removeFrom(0)
 					return fmt.Errorf("image upload (%s): %w", filepath.Base(imgPath), uerr)
 				}
 				uploaded = append(uploaded, *uf)
 			}
 			sp.Stop()
-			attached = nil
+			attached.removeFrom(0)
 		}
 
 		opts.ThinkingMode = effort
@@ -1825,7 +1844,7 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 
 	var cachedModels []qwen.Model
 	for {
-		printPromptBar(model, effort, showThink, autoApprove, chatID, len(attached))
+		printPromptBar(model, effort, showThink, autoApprove, chatID, len(attached.paths))
 		trimmed, err := readPromptLine(stdin, cwd, history, &attached)
 		if err != nil && err != io.EOF {
 			return err
@@ -1838,7 +1857,7 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 		}
 
 		if p, ok := tryResolveDroppedPath(trimmed); ok {
-			attached = append(attached, p)
+			attached.paths = append(attached.paths, p)
 			fmt.Printf("%s %s\n", orange("attached image:"), filepath.Base(p))
 			continue
 		}
@@ -1898,23 +1917,29 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 					fmt.Fprintf(os.Stderr, "%s\n", red(serr.Error()))
 					break
 				}
-				attached = append(attached, p)
+				attached.paths = append(attached.paths, p)
 				fmt.Printf("%s %s\n", orange("attached:"), filepath.Base(p))
 			case "/clear":
-				attached = nil
+				attached.removeFrom(0)
 				fmt.Println(muted("cleared pending image attachments"))
 			case "/compact":
 				sp := newSpinner("compacting session...")
 				var summary strings.Builder
-				res, serr := c.StreamTurn(chatID, parentID, model, "Summarize our conversation so far concisely: key decisions, files edited, current state, and next steps.", opts, func(phase, text string) {
+				compactOpts := opts
+				compactOpts.ThinkingMode = effort
+				compactOpts.LocalMCP = nil
+				_, serr := c.StreamTurn(chatID, parentID, model, "Summarize our conversation so far concisely: key decisions, files edited, current state, and next steps.", compactOpts, func(phase, text string) {
 					if phase != "think" {
 						summary.WriteString(text)
 					}
 				})
 				sp.Stop()
-				_ = res
 				if serr != nil {
 					fmt.Fprintf(os.Stderr, "%s\n", red("compact failed: "+serr.Error()))
+					break
+				}
+				if strings.TrimSpace(summary.String()) == "" {
+					fmt.Fprintln(os.Stderr, red("compact failed: empty summary"))
 					break
 				}
 				newCID, cerr := c.CreateChat(model)
@@ -1922,16 +1947,17 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 					fmt.Fprintf(os.Stderr, "%s\n", red("create chat failed: "+cerr.Error()))
 					break
 				}
-				chatID = newCID
-				parentID = ""
-				turns = 0
-				if summary.Len() > 0 {
-					seedRes, seedErr := c.StreamTurn(chatID, "", model, "Previous session summary for context:\n\n"+summary.String()+"\n\nAcknowledge briefly with 'Ready.'", opts, nil)
-					if seedErr == nil && seedRes.ResponseID != "" {
-						parentID = seedRes.ResponseID
-					}
+				seedRes, seedErr := c.StreamTurn(newCID, "", model, "Previous session summary for context:\n\n"+summary.String()+"\n\nAcknowledge briefly with 'Ready.'", compactOpts, nil)
+				if seedErr != nil {
+					fmt.Fprintf(os.Stderr, "%s\n", red("compact failed: "+seedErr.Error()))
+					break
 				}
-				fmt.Printf("%s %s\n", green("compacted into new chat:"), chatID[:8])
+				if seedRes.ResponseID == "" {
+					fmt.Fprintln(os.Stderr, red("compact failed: missing summary response ID"))
+					break
+				}
+				chatID, parentID, turns = newCID, seedRes.ResponseID, 0
+				fmt.Printf("%s %.8s\n", green("compacted into new chat:"), chatID)
 			case "/thinking", "/think":
 				switch strings.ToLower(arg) {
 				case "on", "true", "1", "show":
@@ -1978,36 +2004,37 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 					if len(models) > 0 {
 						cachedModels = models
 					}
-					if chosen != "" {
-						model = chosen
-						sess.SelectedModel = model
-						_ = config.SaveSession(sess)
-						fmt.Printf("model switched to %s\n", amber(model))
-						if cid, err := c.CreateChat(model); err == nil {
-							chatID = cid
-							parentID = ""
-						}
-					}
-					break
+					arg = chosen
 				}
 				if idx, perr := strconv.Atoi(arg); perr == nil {
 					if len(cachedModels) == 0 {
-						if models, merr := c.Models(); merr == nil {
-							cachedModels = models
+						models, merr := c.Models()
+						if merr != nil {
+							fmt.Fprintf(os.Stderr, "fetch models: %v\n", merr)
+							break
 						}
+						cachedModels = models
 					}
-					if idx >= 1 && idx <= len(cachedModels) {
-						arg = cachedModels[idx-1].ID
+					if idx < 1 || idx > len(cachedModels) {
+						fmt.Fprintf(os.Stderr, "model number %d is out of range\n", idx)
+						break
 					}
+					arg = cachedModels[idx-1].ID
 				}
-				model = arg
+				if arg == "" || arg == model {
+					break
+				}
+				cid, cerr := c.CreateChat(arg)
+				if cerr != nil {
+					fmt.Fprintf(os.Stderr, "switch model: %v\n", cerr)
+					break
+				}
+				model, chatID, parentID, turns = arg, cid, "", 0
 				sess.SelectedModel = model
-				_ = config.SaveSession(sess)
+				if err := config.SaveSession(sess); err != nil {
+					fmt.Fprintf(os.Stderr, "save default model: %v\n", err)
+				}
 				fmt.Printf("model switched to %s\n", amber(model))
-					if cid, err := c.CreateChat(model); err == nil {
-						chatID = cid
-						parentID = ""
-					}
 			case "/new":
 				cid, cerr := c.CreateChat(model)
 				if cerr != nil {
@@ -2045,7 +2072,8 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 				if len(detail.Models) > 0 && detail.Models[0] != "" {
 					model = detail.Models[0]
 				}
-				printThreadTail(detail)
+				turns = 0
+				printThread(detail)
 			default:
 				fmt.Printf("Unknown command: %s (try /help)\n", cmd)
 			}
@@ -2165,7 +2193,7 @@ func runChatCmd(args []string) {
 }
 
 func main() {
-	if len(os.Args) < 2 || strings.HasPrefix(os.Args[1], "-") {
+	if len(os.Args) < 2 || (strings.HasPrefix(os.Args[1], "-") && os.Args[1] != "-h" && os.Args[1] != "--help") {
 		runChatCmd(os.Args[1:])
 		return
 	}
