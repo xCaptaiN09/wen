@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,24 +78,27 @@ func pushUndo(path string, existed bool, prev []byte) {
 
 func UndoLast() (string, error) {
 	undoMu.Lock()
+	defer undoMu.Unlock()
 	if len(undoStack) == 0 {
-		undoMu.Unlock()
 		return "", fmt.Errorf("nothing to undo")
 	}
-	entry := undoStack[len(undoStack)-1]
-	undoStack = undoStack[:len(undoStack)-1]
-	undoMu.Unlock()
+	index := len(undoStack) - 1
+	entry := undoStack[index]
 
-	if !entry.Existed {
+	message := "reverted "
+	if entry.Existed {
+		if err := os.WriteFile(entry.Path, entry.PrevContent, 0o644); err != nil {
+			return "", err
+		}
+	} else {
 		if err := os.Remove(entry.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		return "removed created file " + entry.Path, nil
+		message = "removed created file "
 	}
-	if err := os.WriteFile(entry.Path, entry.PrevContent, 0o644); err != nil {
-		return "", err
-	}
-	return "reverted " + entry.Path, nil
+	undoStack[index] = undoEntry{}
+	undoStack = undoStack[:index]
+	return message + entry.Path, nil
 }
 
 func startProcessRecord(command string) int {
@@ -463,6 +467,43 @@ func resolvePath(cwd, p string) string {
 	return filepath.Clean(filepath.Join(cwd, p))
 }
 
+func openReadScope(cwd, path string, approveExternal func(string) bool) (*os.Root, string, error) {
+	project, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil, "", err
+	}
+	project, err = filepath.EvalSymlinks(project)
+	if err != nil {
+		return nil, "", err
+	}
+	target, err := filepath.EvalSymlinks(resolvePath(project, path))
+	if err != nil {
+		return nil, "", err
+	}
+	rel, err := filepath.Rel(project, target)
+	if err != nil {
+		return nil, "", err
+	}
+	if filepath.IsLocal(rel) {
+		root, err := os.OpenRoot(project)
+		return root, filepath.ToSlash(rel), err
+	}
+
+	if approveExternal == nil || !approveExternal(target) {
+		return nil, "", fmt.Errorf("read outside the project requires approval")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, "", err
+	}
+	if info.IsDir() {
+		root, err := os.OpenRoot(target)
+		return root, ".", err
+	}
+	root, err := os.OpenRoot(filepath.Dir(target))
+	return root, filepath.Base(target), err
+}
+
 func truncate(s string) string {
 	if len(s) <= maxOutputBytes {
 		return s
@@ -511,7 +552,7 @@ func RunShellCommand(cwd, command string) (string, bool) {
 	return truncate(out), false
 }
 
-func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
+func Execute(cwd, name string, rawParams json.RawMessage, approveExternal func(string) bool) (string, bool) {
 	switch name {
 	case "read_file":
 		var p struct {
@@ -522,7 +563,12 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 		if err := json.Unmarshal(rawParams, &p); err != nil {
 			return "error: invalid params: " + err.Error(), true
 		}
-		data, err := os.ReadFile(resolvePath(cwd, p.Path))
+		root, rel, err := openReadScope(cwd, p.Path, approveExternal)
+		if err != nil {
+			return "error: " + err.Error(), true
+		}
+		defer root.Close()
+		data, err := root.ReadFile(rel)
 		if err != nil {
 			return "error: " + err.Error(), true
 		}
@@ -537,7 +583,7 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 				return "", false
 			}
 			end := len(lines)
-			if p.Limit > 0 && start+p.Limit < end {
+			if p.Limit > 0 && p.Limit < end-start {
 				end = start + p.Limit
 			}
 			text = strings.Join(lines[start:end], "\n")
@@ -600,14 +646,25 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 		var p struct {
 			Path string `json:"path"`
 		}
-		_ = json.Unmarshal(rawParams, &p)
-		root := resolvePath(cwd, p.Path)
+		if len(rawParams) > 0 {
+			if err := json.Unmarshal(rawParams, &p); err != nil {
+				return "error: invalid params: " + err.Error(), true
+			}
+		}
+		root, start, err := openReadScope(cwd, p.Path, approveExternal)
+		if err != nil {
+			return "error: " + err.Error(), true
+		}
+		defer root.Close()
 		var out []string
-		err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		err = fs.WalkDir(root.FS(), start, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
+				if path == start {
+					return err
+				}
 				return nil
 			}
-			rel, _ := filepath.Rel(root, path)
+			rel, _ := filepath.Rel(start, path)
 			if rel == "." {
 				return nil
 			}
@@ -618,13 +675,13 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 			if d.IsDir() {
 				out = append(out, rel+"/")
 				if depth >= 1 {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 			} else {
 				out = append(out, rel)
 			}
 			if len(out) >= 200 {
-				return filepath.SkipAll
+				return fs.SkipAll
 			}
 			return nil
 		})
@@ -648,15 +705,22 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 		if err != nil {
 			re = regexp.MustCompile(regexp.QuoteMeta(p.Pattern))
 		}
-		root := resolvePath(cwd, p.Path)
+		root, start, err := openReadScope(cwd, p.Path, approveExternal)
+		if err != nil {
+			return "error: " + err.Error(), true
+		}
+		defer root.Close()
 		var matches []string
-		walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		walkErr := fs.WalkDir(root.FS(), start, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
+				if path == start {
+					return err
+				}
 				return nil
 			}
 			if d.IsDir() {
 				if d.Name() == ".git" || d.Name() == "node_modules" {
-					return filepath.SkipDir
+					return fs.SkipDir
 				}
 				return nil
 			}
@@ -664,13 +728,14 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 			if ierr != nil || info.Size() > 1024*1024 {
 				return nil
 			}
-			data, rerr := os.ReadFile(path)
+			data, rerr := root.ReadFile(path)
 			if rerr != nil || bytes.IndexByte(data, 0) >= 0 {
 				return nil
 			}
-			rel, _ := filepath.Rel(cwd, path)
-			if rel == "" || strings.HasPrefix(rel, "..") {
-				rel = path
+			full := filepath.Join(root.Name(), filepath.FromSlash(path))
+			rel, _ := filepath.Rel(cwd, full)
+			if !filepath.IsLocal(rel) {
+				rel = full
 			}
 			sc := bufio.NewScanner(bytes.NewReader(data))
 			sc.Buffer(make([]byte, 16*1024), 256*1024)
@@ -684,7 +749,7 @@ func Execute(cwd, name string, rawParams json.RawMessage) (string, bool) {
 					}
 					matches = append(matches, fmt.Sprintf("%s:%d:%s", rel, lineNo, line))
 					if len(matches) >= 120 {
-						return filepath.SkipAll
+						return fs.SkipAll
 					}
 				}
 			}

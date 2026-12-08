@@ -26,6 +26,14 @@ import (
 
 const defaultModel = "qwen3.7-plus"
 
+type toolPermissions string
+
+const (
+	permissionApproval toolPermissions = "approval"
+	permissionAuto     toolPermissions = "auto"
+	permissionFull     toolPermissions = "full"
+)
+
 var useColor = func() bool {
 	return term.IsTerminal(int(os.Stdout.Fd())) && os.Getenv("TERM") != "dumb"
 }()
@@ -133,6 +141,7 @@ var slashCommands = []slashCmd{
 	{"/ps", "Show shell commands run in this session"},
 	{"/new", "Start a fresh chat"},
 	{"/auto", "Toggle auto-approve for mutating tools"},
+	{"/permissions", "Set tool permissions (approval | auto | full)"},
 	{"/help", "Show all commands and shortcuts"},
 	{"/exit", "Quit wen and print resume ID"},
 }
@@ -143,7 +152,7 @@ func clearScreen() {
 	}
 }
 
-func printBanner(cwd, model, effort, chatID string, showThink, auto bool) {
+func printBanner(cwd, model, effort, chatID string, showThink bool, permissions toolPermissions) {
 	w := termWidth()
 	inner := w - 2
 	if inner < 34 {
@@ -182,7 +191,7 @@ func printBanner(cwd, model, effort, chatID string, showThink, auto bool) {
 		orangeBold("WEN CLI") + muted(" · coding agent"),
 		muted("dir:    ") + cream(shortPath(cwd, maxDir)),
 		muted("model:  ") + amber(model),
-		muted("effort: ") + amber(effort) + muted(" · think: ") + onOffStr(showThink) + muted(" · auto: ") + onOffStr(auto),
+		muted("effort: ") + amber(effort) + muted(" · think: ") + onOffStr(showThink) + muted(" · access: ") + amber(string(permissions)),
 		muted("chat:   ") + cream(shortID),
 		muted("/ cmd · @ file · ! shell · Ctrl+V img"),
 	}
@@ -1368,13 +1377,13 @@ func renderDiffLines(path string, lines []tools.DiffLine) {
 	}
 }
 
-func confirmTool(in *bufio.Reader, auto *bool, cwd string, tc qwen.ToolCall) bool {
+func confirmTool(in *bufio.Reader, permissions *toolPermissions, cwd string, tc qwen.ToolCall) bool {
 	if tc.Name == "edit_file" || tc.Name == "write_file" {
 		if p, diff := tools.PreviewDiff(cwd, tc.Name, tc.Params); len(diff) > 0 {
 			renderDiffLines(p, diff)
 		}
 	}
-	if *auto || !tools.IsMutating(tc.Name) {
+	if *permissions != permissionApproval || !tools.IsMutating(tc.Name) {
 		return true
 	}
 	fmt.Fprintf(os.Stderr, "  %s ", amber("Allow? [y/N/a(lways)]:"))
@@ -1386,11 +1395,24 @@ func confirmTool(in *bufio.Reader, auto *bool, cwd string, tc qwen.ToolCall) boo
 	case "y", "yes":
 		return true
 	case "a", "always":
-		*auto = true
+		*permissions = permissionAuto
 		return true
 	default:
 		return false
 	}
+}
+
+func confirmExternalRead(in *bufio.Reader, permissions toolPermissions, path string) bool {
+	if permissions == permissionFull {
+		return true
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "  %s\n  %s ", amber(fmt.Sprintf("Read outside the project: %q", path)), amber("Allow this read? [y/N]:"))
+	line, err := in.ReadString('\n')
+	answer := strings.ToLower(strings.TrimSpace(line))
+	return err == nil && (answer == "y" || answer == "yes")
 }
 
 func printShellPreview(out string) {
@@ -1428,7 +1450,7 @@ func modelTags(m qwen.Model) string {
 	return strings.Join(tags, ", ")
 }
 
-func printStatus(c *qwen.Client, model, effort string, showThink, auto bool, chatID string, turns int) {
+func printStatus(c *qwen.Client, model, effort string, showThink bool, permissions toolPermissions, chatID string, turns int) {
 	u, err := c.User()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fetch user: %v\n", err)
@@ -1446,7 +1468,7 @@ func printStatus(c *qwen.Client, model, effort string, showThink, auto bool, cha
 		fmt.Printf("%s %s\n", muted("Model:   "), amber(model))
 		fmt.Printf("%s %s\n", muted("Effort:  "), effort)
 		fmt.Printf("%s %v\n", muted("Thinking:"), showThink)
-		fmt.Printf("%s %v\n", muted("Auto:    "), auto)
+		fmt.Printf("%s %s\n", muted("Access:  "), permissions)
 		fmt.Printf("%s %d turns · %d undo steps\n", muted("Session: "), turns, tools.UndoCount())
 	}
 	if chatID != "" {
@@ -1520,6 +1542,7 @@ func printHelp() {
 		"  /ps                        Show shell commands run in this session",
 		"  /new                       Start a fresh chat",
 		"  /auto                      Toggle auto-approve for mutating tools",
+		"  /permissions [approval|auto|full]  Set permissions for this session",
 		"  /exit, /quit               Quit wen and print resume ID",
 		"",
 		orangeBold("Shortcuts & input:"),
@@ -1533,7 +1556,7 @@ func printHelp() {
 	}, "\n"))
 }
 
-func printPromptBar(model, effort string, showThink, auto bool, chatID string, attachedCount int) {
+func printPromptBar(model, effort string, showThink bool, permissions toolPermissions, chatID string, attachedCount int) {
 	w := termWidth()
 	rule := borderC(strings.Repeat("─", w))
 	effortStr := effort
@@ -1558,7 +1581,7 @@ func printPromptBar(model, effort string, showThink, auto bool, chatID string, a
 		muted("·"),
 		muted("think:")+" "+onOffStr(showThink),
 		muted("·"),
-		muted("auto:")+" "+onOffStr(auto),
+		muted("access:")+" "+amber(string(permissions)),
 		muted("·"),
 		muted("chat:"+shortID),
 		extra,
@@ -1566,32 +1589,74 @@ func printPromptBar(model, effort string, showThink, auto bool, chatID string, a
 	)
 }
 
-func pickChat(c *qwen.Client) (string, error) {
-	chats, err := c.ListChats(1)
-	if err != nil {
-		return "", err
+func pickChat(list func(int) ([]qwen.ChatSummary, error), choose func(string, []menuItem, int) (string, bool)) (string, error) {
+	const (
+		pageSize = 12
+		older    = "older"
+		newer    = "newer"
+	)
+	var pages [][]qwen.ChatSummary
+	seen := make(map[string]bool)
+	serverPage, page := 1, 0
+	hasMore := true
+	for {
+		if page == len(pages) {
+			chats, err := list(serverPage)
+			if err != nil {
+				return "", err
+			}
+			serverPage++
+			var unique []qwen.ChatSummary
+			for _, ch := range chats {
+				if !seen[ch.ID] {
+					seen[ch.ID] = true
+					unique = append(unique, ch)
+				}
+			}
+			if len(unique) == 0 {
+				if page == 0 {
+					return "", fmt.Errorf("no chats found")
+				}
+				hasMore = false
+				page--
+				fmt.Println(muted("No older chats."))
+				continue
+			}
+			for len(unique) > 0 {
+				end := min(pageSize, len(unique))
+				pages = append(pages, unique[:end])
+				unique = unique[end:]
+			}
+		}
+
+		items := make([]menuItem, 0, len(pages[page])+2)
+		for _, ch := range pages[page] {
+			ts := time.Unix(ch.UpdatedAt, 0).Format("2006-01-02 15:04")
+			items = append(items, menuItem{
+				label: fmt.Sprintf("%s  %s  %s", muted(fmt.Sprintf("%.8s", ch.ID)), muted(ts), ch.Title),
+				value: "chat:" + ch.ID,
+			})
+		}
+		if page > 0 {
+			items = append(items, menuItem{label: "Newer chats", value: newer})
+		}
+		if hasMore || page+1 < len(pages) {
+			items = append(items, menuItem{label: "Older chats", value: older})
+		}
+
+		chosen, ok := choose(fmt.Sprintf("Resume Chat · Page %d", page+1), items, 0)
+		if !ok {
+			return "", nil
+		}
+		switch chosen {
+		case older:
+			page++
+		case newer:
+			page--
+		default:
+			return strings.TrimPrefix(chosen, "chat:"), nil
+		}
 	}
-	if len(chats) == 0 {
-		return "", fmt.Errorf("no chats found")
-	}
-	limit := len(chats)
-	if limit > 12 {
-		limit = 12
-	}
-	items := make([]menuItem, 0, limit)
-	for i := 0; i < limit; i++ {
-		ch := chats[i]
-		ts := time.Unix(ch.UpdatedAt, 0).Format("2006-01-02 15:04")
-		items = append(items, menuItem{
-			label: fmt.Sprintf("%s  %s  %s", muted(ch.ID[:8]), muted(ts), ch.Title),
-			value: ch.ID,
-		})
-	}
-	chosen, ok := selectMenu("Resume Chat", items, 0)
-	if !ok {
-		return "", nil
-	}
-	return chosen, nil
 }
 
 func printThread(detail *qwen.ChatDetail) {
@@ -1606,8 +1671,13 @@ func printThread(detail *qwen.ChatDetail) {
 
 func loadProjectInstructions(cwd string) string {
 	base := fmt.Sprintf("You are wen, a concise terminal coding agent running in %s. Use the wen local tools to inspect, edit, and run commands rather than guessing.", cwd)
+	root, err := os.OpenRoot(cwd)
+	if err != nil {
+		return base
+	}
+	defer root.Close()
 	for _, name := range []string{"AGENTS.md", "WEN.md"} {
-		data, err := os.ReadFile(filepath.Join(cwd, name))
+		data, err := root.ReadFile(name)
 		if err == nil && len(data) > 0 {
 			content := string(data)
 			if len(content) > 8000 {
@@ -1662,9 +1732,13 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 		cwd = "."
 	}
 
+	permissions := permissionApproval
+	if autoApprove {
+		permissions = permissionAuto
+	}
 	if !oneShot {
 		clearScreen()
-		printBanner(cwd, model, effort, chatID, showThink, autoApprove)
+		printBanner(cwd, model, effort, chatID, showThink, permissions)
 		if resumeDetail != nil {
 			fmt.Println()
 			printThread(resumeDetail)
@@ -1683,6 +1757,9 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 		ThinkingFormat: "summary",
 	}
 	stdin := bufio.NewReader(os.Stdin)
+	approveExternal := func(path string) bool {
+		return confirmExternalRead(stdin, permissions, path)
+	}
 	var history []string
 	attached := imageAttachments{clipboard: make(map[string]bool)}
 	defer attached.removeFrom(0)
@@ -1790,10 +1867,10 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 				fmt.Fprintf(os.Stderr, "%s %s %s\n", orange("•"), orangeBold(tc.Name), cream(tools.FormatCall(tc.Name, tc.Params)))
 				var out string
 				var failed bool
-				if confirmTool(stdin, &autoApprove, cwd, tc) {
+				if confirmTool(stdin, &permissions, cwd, tc) {
 					t0 := time.Now()
 					sp := newSpinner("running " + tc.Name + "...")
-					out, failed = tools.Execute(cwd, tc.Name, tc.Params)
+					out, failed = tools.Execute(cwd, tc.Name, tc.Params, approveExternal)
 					sp.Stop()
 					elapsed := time.Since(t0).Round(time.Millisecond)
 					if failed {
@@ -1844,7 +1921,7 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 
 	var cachedModels []qwen.Model
 	for {
-		printPromptBar(model, effort, showThink, autoApprove, chatID, len(attached.paths))
+		printPromptBar(model, effort, showThink, permissions, chatID, len(attached.paths))
 		trimmed, err := readPromptLine(stdin, cwd, history, &attached)
 		if err != nil && err != io.EOF {
 			return err
@@ -1890,12 +1967,45 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 			case "/help", "/?":
 				printHelp()
 			case "/status":
-				printStatus(c, model, effort, showThink, autoApprove, chatID, turns)
+				printStatus(c, model, effort, showThink, permissions, chatID, turns)
 			case "/ps":
 				printProcesses()
 			case "/auto":
-				autoApprove = !autoApprove
-				fmt.Printf("auto-approve: %v\n", autoApprove)
+				if permissions == permissionApproval {
+					permissions = permissionAuto
+				} else {
+					permissions = permissionApproval
+				}
+				fmt.Printf("auto-approve: %v\n", permissions == permissionAuto)
+			case "/permissions":
+				if arg == "" && term.IsTerminal(int(os.Stdin.Fd())) {
+					items := []menuItem{
+						{label: "Approval · ask for writes, shell commands, and external reads", value: string(permissionApproval)},
+						{label: "Auto · preapprove writes and shell commands", value: string(permissionAuto)},
+						{label: "Full · preapprove all tools, including external reads", value: string(permissionFull)},
+					}
+					current := 0
+					for i, item := range items {
+						if item.value == string(permissions) {
+							current = i
+							break
+						}
+					}
+					var ok bool
+					arg, ok = selectMenu("Tool Permissions", items, current)
+					if !ok {
+						break
+					}
+				}
+				if arg != "" {
+					switch next := toolPermissions(strings.ToLower(arg)); next {
+					case permissionApproval, permissionAuto, permissionFull:
+						permissions = next
+					default:
+						fmt.Fprintln(os.Stderr, "Use /permissions [approval|auto|full]")
+					}
+				}
+				fmt.Printf("Tool permissions: %s\n", permissions)
 			case "/undo":
 				msg, uerr := tools.UndoLast()
 				if uerr != nil {
@@ -2048,7 +2158,7 @@ func runChatLoop(c *qwen.Client, sess *config.Session, model, chatID, parentID, 
 			case "/resume":
 				targetID := arg
 				if targetID == "" {
-					picked, perr := pickChat(c)
+					picked, perr := pickChat(c.ListChats, selectMenu)
 					if perr != nil {
 						fmt.Fprintf(os.Stderr, "list chats: %v\n", perr)
 						break
@@ -2213,7 +2323,7 @@ func main() {
 		if m == "" {
 			m = defaultModel
 		}
-		printStatus(c, m, resolveEffort(sess, ""), !sess.HideThinking, false, "", 0)
+		printStatus(c, m, resolveEffort(sess, ""), !sess.HideThinking, permissionApproval, "", 0)
 
 	case "models":
 		sess, c := loadClient()
@@ -2263,7 +2373,7 @@ func main() {
 			chatID = f.rest[0]
 		} else {
 			var err error
-			chatID, err = pickChat(c)
+			chatID, err = pickChat(c.ListChats, selectMenu)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "list chats: %v\n", err)
 				os.Exit(1)

@@ -55,12 +55,19 @@ If the service rejects a saved session with HTTP 401, run `wen login` again.
 - `/compact` - Summarize conversation into a fresh chat
 - `/attach <path>` - Attach an image for the next prompt
 - `/clear` - Clear all pending image attachments
-- `/resume [id|#]` - Switch to a previous chat
+- `/resume [id|#]` - Switch to a previous chat. Use **Older chats** and **Newer chats** in the picker.
 - `/ps` - List shell commands executed in this session
 - `/new` - Start a new chat
 - `/auto` - Toggle tool auto-approval
+- `/permissions [approval|auto|full]` - Choose tool permissions for the current session
 - `/help` - Show built-in help
 - `/exit` - Exit and print resume ID
+
+### Tool permissions
+
+- `approval` is the default. In-project reads are automatic. Writes, shell commands, and file-tool reads outside the project ask for approval.
+- `auto` preapproves writes and shell commands. File tools still ask before reading outside the project. `--yes` and `/auto` enable this mode.
+- `full` preapproves all tools, including file reads outside the project.
 
 ### Input and Shortcuts
 

@@ -2,13 +2,70 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/xCaptaiN09/wen/internal/qwen"
 )
+
+func TestResumePickerPagesThroughChats(t *testing.T) {
+	var first []qwen.ChatSummary
+	for i := range 13 {
+		first = append(first, qwen.ChatSummary{ID: fmt.Sprintf("chat-%02d", i+1)})
+	}
+	var fetched []int
+	list := func(page int) ([]qwen.ChatSummary, error) {
+		fetched = append(fetched, page)
+		switch page {
+		case 1:
+			return first, nil
+		case 2:
+			return []qwen.ChatSummary{{ID: "older-1"}}, nil
+		default:
+			return nil, nil
+		}
+	}
+	steps := []struct {
+		page    int
+		visible string
+		action  string
+	}{
+		{1, "chat:chat-12", "older"},
+		{2, "chat:chat-13", "older"},
+		{3, "chat:older-1", "older"},
+		{3, "chat:older-1", "newer"},
+		{2, "chat:chat-13", "older"},
+		{3, "chat:older-1", "chat:older-1"},
+	}
+	choose := func(title string, items []menuItem, _ int) (string, bool) {
+		if len(steps) == 0 {
+			t.Fatal("unexpected picker page")
+		}
+		step := steps[0]
+		steps = steps[1:]
+		has := func(value string) bool {
+			return slices.ContainsFunc(items, func(item menuItem) bool { return item.value == value })
+		}
+		if !strings.HasSuffix(title, fmt.Sprintf("Page %d", step.page)) || !has(step.visible) || !has(step.action) {
+			t.Fatalf("page %q items %+v, want page %d with %s and %s", title, items, step.page, step.visible, step.action)
+		}
+		if len(fetched) == 3 && step.page == 3 && has("older") {
+			t.Fatal("end of history should hide Older chats")
+		}
+		return step.action, true
+	}
+	got, err := pickChat(list, choose)
+	if err != nil || got != "older-1" {
+		t.Fatalf("selected %q, error %v", got, err)
+	}
+	if len(steps) != 0 || !slices.Equal(fetched, []int{1, 2, 3}) {
+		t.Fatalf("unvisited picker steps: %d, server pages fetched: %v", len(steps), fetched)
+	}
+}
 
 func TestRemoveAttachmentsKeepsUserImages(t *testing.T) {
 	dir := t.TempDir()
@@ -79,5 +136,15 @@ func TestLoadProjectInstructions(t *testing.T) {
 	}
 	if got := loadProjectInstructions(dir); !strings.Contains(got, "Instructions from wen") {
 		t.Fatalf("missing WEN.md fallback: %s", got)
+	}
+	external := filepath.Join(t.TempDir(), "shared.md")
+	if err := os.WriteFile(external, []byte("external fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, filepath.Join(dir, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadProjectInstructions(dir); !strings.Contains(got, "Instructions from wen") || strings.Contains(got, "external fixture") {
+		t.Fatalf("project instructions followed an external link: %s", got)
 	}
 }
